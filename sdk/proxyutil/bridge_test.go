@@ -534,6 +534,11 @@ func TestBridgeStartupFailureMapping(t *testing.T) {
 	if !strings.Contains(message, "cannot reach the proxy server") {
 		t.Fatalf("missing actionable hint: %v", message)
 	}
+	// A first failure must report the real cause, not the retry cooldown
+	// notice that only applies once a previous attempt already failed.
+	if strings.Contains(message, "failed recently") {
+		t.Fatalf("first failure reported as a cooldown: %v", message)
+	}
 
 	// The immediate retry must hit the cooldown instead of respawning.
 	_, errRetry := dialer.(interface {
@@ -677,12 +682,59 @@ func TestBridgeLaunchRemovesStaleReadyFile(t *testing.T) {
 		t.Fatal(errParse)
 	}
 	entry := &bridgeEntry{spec: setting.bridge}
-	_, errLaunch := entry.launchOnce(dir)
+	errLaunch := entry.launchOnce(dir)
 	if errLaunch == nil {
 		t.Fatalf("launch with a failing helper unexpectedly succeeded")
 	}
 	if _, errStat := os.Stat(staleReady); !errors.Is(errStat, os.ErrNotExist) {
 		t.Fatalf("stale ready file survived the launch attempt")
+	}
+}
+
+func TestBridgeLaunchRemovesConfigFile(t *testing.T) {
+	useFakeHelper(t, "exit-known-code")
+	dir := t.TempDir()
+	setting, errParse := Parse("turn://u:p@config-cleanup.example.com")
+	if errParse != nil {
+		t.Fatal(errParse)
+	}
+	entry := &bridgeEntry{spec: setting.bridge}
+	if errLaunch := entry.launchOnce(dir); errLaunch == nil {
+		t.Fatalf("launch with a failing helper unexpectedly succeeded")
+	}
+	// The config file carries the node password; it must not survive the
+	// attempt once the helper has read it.
+	if _, errStat := os.Stat(filepath.Join(dir, "config.json")); !errors.Is(errStat, os.ErrNotExist) {
+		t.Fatalf("config file survived the launch attempt")
+	}
+}
+
+func TestBridgePruneCandidate(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name     string
+		err      error
+		launch   bool
+		inUse    int32
+		lastFail time.Duration // age relative to now
+		want     bool
+	}{
+		{name: "fresh failure is kept", err: errors.New("boom"), lastFail: time.Minute, want: false},
+		{name: "old failure is pruned", err: errors.New("boom"), lastFail: 11 * time.Minute, want: true},
+		{name: "healthy entry is kept", lastFail: 11 * time.Minute, want: false},
+		{name: "launching entry is kept", err: errors.New("boom"), launch: true, lastFail: 11 * time.Minute, want: false},
+		{name: "entry in use is kept", err: errors.New("boom"), inUse: 1, lastFail: 11 * time.Minute, want: false},
+		{name: "never failed is kept", err: errors.New("boom"), want: false},
+	}
+	for _, tc := range cases {
+		entry := &bridgeEntry{err: tc.err, launching: tc.launch, spec: &bridgeSpec{key: tc.name}}
+		entry.inUse.Store(tc.inUse)
+		if tc.lastFail != 0 {
+			entry.lastFail.Store(now.Add(-tc.lastFail).UnixNano())
+		}
+		if got := entry.pruneCandidate(now); got != tc.want {
+			t.Fatalf("%s: pruneCandidate = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -704,7 +756,7 @@ func TestBridgeRealHelperConfigCompatibility(t *testing.T) {
 	}
 	entry := &bridgeEntry{spec: setting.bridge}
 	dir := t.TempDir()
-	_, errLaunch := entry.launchOnce(dir)
+	errLaunch := entry.launchOnce(dir)
 	if errLaunch == nil {
 		t.Fatalf("unreachable server must fail the launch")
 	}

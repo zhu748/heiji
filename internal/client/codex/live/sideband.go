@@ -731,19 +731,13 @@ func newSidebandDialer(proxyURL string) *websocket.Dialer {
 		// A dialer (instead of Proxy) covers the websocket handshake and
 		// every subsequent frame; the launcher in sdk/proxyutil bridges
 		// the node to a loopback SOCKS5 endpoint.
-		proxyDialer, _, errBridge := proxyutil.BuildDialer(proxyURL)
+		dialContext, errBridge := proxyutil.NewBridgeDialContext(proxyURL)
 		if errBridge != nil {
 			log.Errorf("codex live sideband: proxy bridge setup failed: %v", errBridge)
 			return dialer
 		}
 		dialer.Proxy = nil
-		if contextDialer, ok := proxyDialer.(xproxy.ContextDialer); ok {
-			dialer.NetDialContext = contextDialer.DialContext
-		} else {
-			dialer.NetDialContext = func(_ context.Context, network, address string) (net.Conn, error) {
-				return proxyDialer.Dial(network, address)
-			}
-		}
+		dialer.NetDialContext = dialContext
 	case "socks5", "socks5h":
 		var proxyAuth *xproxy.Auth
 		if setting.URL.User != nil {

@@ -681,14 +681,11 @@ func dialProxyTunnel(
 	// TURN/TURNS/SSTP nodes are proxied through the loopback SOCKS5 endpoint
 	// of the bridge helper instead of a raw tunnel to the node itself.
 	if proxyutil.IsBridgeScheme(proxyURL.Scheme) {
-		bridgeDialer, _, errBridge := proxyutil.BuildDialer(proxyURL.String())
+		dialContext, errBridge := proxyutil.NewBridgeDialContext(proxyURL.String())
 		if errBridge != nil {
 			return nil, fmt.Errorf("pluginhost: proxy bridge setup: %w", errBridge)
 		}
-		if contextDialer, ok := bridgeDialer.(proxy.ContextDialer); ok {
-			return contextDialer.DialContext(ctx, "tcp", targetAddr)
-		}
-		return bridgeDialer.Dial("tcp", targetAddr)
+		return dialContext(ctx, "tcp", targetAddr)
 	}
 
 	pHost := proxyURL.Hostname()

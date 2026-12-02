@@ -63,6 +63,13 @@ const (
 	bridgeReadyTimeoutTURN = 10 * time.Second
 	bridgeReadyTimeoutSSTP = 35 * time.Second
 	bridgeProbeTimeout     = 5 * time.Second
+	bridgeDialTimeout      = 90 * time.Second
+	bridgeReadyPollMin     = 10 * time.Millisecond
+	bridgeReadyPollMax     = 200 * time.Millisecond
+	// bridgeRetainFailed bounds registry growth when proxy URLs churn
+	// (rotating credentials, per-request overrides): a failed entry and its
+	// state directory are dropped once the failure is this old.
+	bridgeRetainFailed = 10 * time.Minute
 )
 
 // isBridgeScheme reports whether the scheme names a helper-backed proxy
@@ -307,6 +314,12 @@ type bridgeEntry struct {
 	dead      bool // the helper process exited
 	err       error
 
+	// gen identifies the helper process generation. The waiter goroutine of
+	// a process may only publish its death while that generation is still
+	// current, so a recycled helper's waiter cannot mark a fresh process
+	// dead (and a port-collision retry cannot poison the next attempt).
+	gen uint64
+
 	inUse    atomic.Int32
 	lastUsed atomic.Int64
 	lastFail atomic.Int64
@@ -339,6 +352,24 @@ type bridgeProtocolDialer struct {
 	spec *bridgeSpec
 }
 
+// NewBridgeDialContext returns the per-connection dial function used by
+// clients that cannot express their hop through an http.Proxy hook
+// (websocket handshakes, raw TCP consumers). It is the bridge counterpart of
+// BuildDialer for those callers, so each integration site stays a two-line
+// change instead of repeating the dialer plumbing.
+func NewBridgeDialContext(raw string) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {
+	dialer, _, errDialer := BuildDialer(raw)
+	if errDialer != nil {
+		return nil, errDialer
+	}
+	if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
+		return contextDialer.DialContext, nil
+	}
+	return func(_ context.Context, network, addr string) (net.Conn, error) {
+		return dialer.Dial(network, addr)
+	}, nil
+}
+
 func (d *bridgeProtocolDialer) Dial(network, addr string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, addr)
 }
@@ -357,10 +388,21 @@ func dialThroughBridge(ctx context.Context, spec *bridgeSpec, network, addr stri
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, fmt.Errorf("network %q is not supported by the proxy bridge", network)
 	}
+	// Plain proxy.Dialer callers (websocket clients without a context) get a
+	// floor here: the helper bounds its own target dial, but a wedged helper
+	// must not park the caller's goroutine forever.
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, bridgeDialTimeout)
+		defer cancel()
+	}
 	entry, dialer, errDialer := bridgeForSpec(ctx, spec)
 	if errDialer != nil {
 		return nil, errDialer
 	}
+	// Pin before dialing, not after: the idle sweeper must not recycle the
+	// helper in the window between the readiness check and the first byte.
+	entry.inUse.Add(1)
 	var conn net.Conn
 	var errConn error
 	if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
@@ -369,6 +411,7 @@ func dialThroughBridge(ctx context.Context, spec *bridgeSpec, network, addr stri
 		conn, errConn = dialer.Dial(network, addr)
 	}
 	if errConn != nil {
+		entry.inUse.Add(-1)
 		return nil, fmt.Errorf("dial through %s proxy bridge failed: %w", spec.Scheme, errConn)
 	}
 	return newBridgeConn(conn, entry), nil
@@ -392,30 +435,22 @@ func bridgeForSpec(ctx context.Context, spec *bridgeSpec) (*bridgeEntry, proxy.D
 	return entry, dialer, nil
 }
 
-// dialer returns the SOCKS5 dialer of a running helper, launching it first
-// if necessary.
+// dialer blocks until a helper is attached (launching it if needed) and
+// returns its SOCKS5 dialer. The dialer is read under the same lock as the
+// readiness check, so a concurrent idle recycle cannot hand back a dialer
+// for a helper that has just been stopped.
 func (e *bridgeEntry) dialer(ctx context.Context) (proxy.Dialer, error) {
-	if errStart := e.ensureStarted(ctx); errStart != nil {
-		return nil, errStart
-	}
-	e.mu.Lock()
-	dialer := e.socks
-	e.mu.Unlock()
-	if dialer == nil {
-		return nil, fmt.Errorf("proxy bridge for %s is not running", e.spec.display())
-	}
-	return dialer, nil
-}
-
-// ensureStarted blocks until a helper is attached (launching it if needed)
-// and returns the failure of the most recent launch attempt otherwise.
-func (e *bridgeEntry) ensureStarted(ctx context.Context) error {
-	for attempt := 0; attempt < 2; attempt++ {
+	// waited records that this call already observed a launch attempt
+	// finish; the backoff notice only makes sense for failures that happened
+	// before the call started.
+	waited := false
+	for attempt := 0; attempt < bridgeStartAttempts; attempt++ {
 		e.mu.Lock()
-		if e.running && !e.dead {
+		if e.running && !e.dead && e.socks != nil {
 			e.lastUsed.Store(time.Now().UnixNano())
+			dialer := e.socks
 			e.mu.Unlock()
-			return nil
+			return dialer, nil
 		}
 		if e.launching {
 			// Someone else is starting the helper: wait for their result.
@@ -424,18 +459,25 @@ func (e *bridgeEntry) ensureStarted(ctx context.Context) error {
 			select {
 			case <-ready:
 			case <-ctx.Done():
-				return fmt.Errorf("proxy bridge startup for %s interrupted: %w", e.spec.display(), ctx.Err())
+				return nil, fmt.Errorf("proxy bridge startup for %s interrupted: %w", e.spec.display(), ctx.Err())
 			}
+			waited = true
 			continue
 		}
 		if e.err != nil {
+			errRecent := e.err
+			if waited {
+				// This call waited for the attempt being backed off from:
+				// surface the real cause instead of "failed recently".
+				e.mu.Unlock()
+				return nil, errRecent
+			}
 			// A recent failure backs off briefly instead of letting every
 			// request respawn the helper immediately.
 			cooldown := bridgeRetryCooldown - time.Since(time.Unix(0, e.lastFail.Load()))
 			if cooldown > 0 {
-				errRecent := e.err
 				e.mu.Unlock()
-				return fmt.Errorf("proxy bridge failed recently: %v (retry available in %s)",
+				return nil, fmt.Errorf("proxy bridge failed recently: %v (retry available in %s)",
 					errRecent, cooldown.Round(time.Millisecond))
 			}
 		}
@@ -450,20 +492,17 @@ func (e *bridgeEntry) ensureStarted(ctx context.Context) error {
 		select {
 		case <-ready:
 		case <-ctx.Done():
-			return fmt.Errorf("proxy bridge startup for %s interrupted: %w", e.spec.display(), ctx.Err())
+			return nil, fmt.Errorf("proxy bridge startup for %s interrupted: %w", e.spec.display(), ctx.Err())
 		}
+		waited = true
 	}
 	e.mu.Lock()
 	errLast := e.err
-	running, dead := e.running, e.dead
 	e.mu.Unlock()
 	if errLast != nil {
-		return errLast
+		return nil, errLast
 	}
-	if running && !dead {
-		return nil
-	}
-	return fmt.Errorf("proxy bridge for %s is not running", e.spec.display())
+	return nil, fmt.Errorf("proxy bridge for %s is not running", e.spec.display())
 }
 
 // launch runs the startup attempts and closes ready exactly once, so all
@@ -495,7 +534,7 @@ func (e *bridgeEntry) launchAttempts() error {
 	}
 	var lastErr error
 	for attempt := 0; attempt < bridgeStartAttempts; attempt++ {
-		_, errAttempt := e.launchOnce(dir)
+		errAttempt := e.launchOnce(dir)
 		if errAttempt == nil {
 			return nil
 		}
@@ -509,10 +548,10 @@ func (e *bridgeEntry) launchAttempts() error {
 
 // launchOnce performs one startup attempt: write the config, spawn the
 // helper, wait for the ready file, then verify the SOCKS5 greeting.
-func (e *bridgeEntry) launchOnce(dir string) (string, error) {
+func (e *bridgeEntry) launchOnce(dir string) error {
 	port, errPort := freeLoopbackPort()
 	if errPort != nil {
-		return "", errPort
+		return errPort
 	}
 	cfg := &bridgeProcessConfig{
 		Scheme:     e.spec.Scheme,
@@ -530,45 +569,51 @@ func (e *bridgeEntry) launchOnce(dir string) (string, error) {
 	}
 	data, errMarshal := json.Marshal(cfg)
 	if errMarshal != nil {
-		return "", fmt.Errorf("encode proxy bridge config: %w", errMarshal)
+		return fmt.Errorf("encode proxy bridge config: %w", errMarshal)
 	}
 	configPath := filepath.Join(dir, "config.json")
 	if errWrite := os.WriteFile(configPath, data, 0o600); errWrite != nil {
-		return "", fmt.Errorf("write proxy bridge config: %w", errWrite)
+		return fmt.Errorf("write proxy bridge config: %w", errWrite)
 	}
+	// The helper reads its config exactly once, before it binds the listener,
+	// so it can be dropped on the way out of this attempt: the node password
+	// does not stay at rest for the rest of the process lifetime.
+	defer os.Remove(configPath)
 	// A previous attempt in this directory may have left a stale ready file
 	// (same node, helper died or was recycled); remove it so readiness is
 	// only ever signaled by this attempt.
 	if errReady := os.Remove(cfg.ReadyFile); errReady != nil && !errors.Is(errReady, os.ErrNotExist) {
-		return "", fmt.Errorf("remove stale ready file: %w", errReady)
+		return fmt.Errorf("remove stale ready file: %w", errReady)
 	}
 	// The log is truncated per attempt: post-mortem classification of THIS
 	// attempt must not see diagnostics of a previous one.
 	logPath := filepath.Join(dir, "log")
 	logFile, errOpen := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if errOpen != nil {
-		return "", fmt.Errorf("open proxy bridge log: %w", errOpen)
+		return fmt.Errorf("open proxy bridge log: %w", errOpen)
 	}
 	cmd, errCmd := bridgeSpawner(configPath)
 	if errCmd != nil {
 		logFile.Close()
-		return "", errCmd
+		return errCmd
 	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	stdin, errPipe := cmd.StdinPipe()
 	if errPipe != nil {
 		logFile.Close()
-		return "", fmt.Errorf("pipe proxy bridge stdin: %w", errPipe)
+		return fmt.Errorf("pipe proxy bridge stdin: %w", errPipe)
 	}
 	if errStart := cmd.Start(); errStart != nil {
 		logFile.Close()
-		return "", fmt.Errorf("start proxy bridge for %s: %w", e.spec.display(), errStart)
+		return fmt.Errorf("start proxy bridge for %s: %w", e.spec.display(), errStart)
 	}
 	logFile.Close() // the child owns its descriptor dup
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	e.mu.Lock()
+	e.gen++
+	gen := e.gen
 	e.cmd = cmd
 	e.stdin = stdin
 	e.dir = dir
@@ -576,28 +621,31 @@ func (e *bridgeEntry) launchOnce(dir string) (string, error) {
 	go func() {
 		_ = cmd.Wait()
 		e.mu.Lock()
-		e.dead = true
-		e.launching = false
+		// Publish death only for the process this waiter was started for.
+		if e.gen == gen {
+			e.dead = true
+			e.launching = false
+		}
 		e.mu.Unlock()
 	}()
 	if errReady := e.awaitReady(cfg.ReadyFile, e.readyTimeout()); errReady != nil {
 		e.teardown()
-		return "", e.classify(errReady, logPath)
+		return e.classify(errReady, logPath)
 	}
 	if errProbe := probeBridgeSOCKS(addr); errProbe != nil {
 		e.teardown()
-		return "", e.classify(fmt.Errorf("SOCKS5 greeting probe failed: %w", errProbe), logPath)
+		return e.classify(fmt.Errorf("SOCKS5 greeting probe failed: %w", errProbe), logPath)
 	}
 	socks, errSOCKS := proxy.SOCKS5("tcp", addr, nil, socksForwardDialer())
 	if errSOCKS != nil {
 		e.teardown()
-		return "", fmt.Errorf("create bridge SOCKS5 dialer: %w", errSOCKS)
+		return fmt.Errorf("create bridge SOCKS5 dialer: %w", errSOCKS)
 	}
 	e.mu.Lock()
 	e.addrStr = addr
 	e.socks = socks
 	e.mu.Unlock()
-	return addr, nil
+	return nil
 }
 
 func (e *bridgeEntry) readyTimeout() time.Duration {
@@ -611,6 +659,10 @@ func (e *bridgeEntry) readyTimeout() time.Duration {
 // helper that exits early fails the wait immediately.
 func (e *bridgeEntry) awaitReady(path string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	// Back off from a fast poll to a slow one: a TURN allocation answers in
+	// milliseconds, while an SSTP handshake can legitimately take half a
+	// minute, and 700 identical stat calls buy nothing.
+	interval := bridgeReadyPollMin
 	for {
 		if data, errRead := os.ReadFile(path); errRead == nil && strings.TrimSpace(string(data)) == "ready" {
 			return nil
@@ -621,10 +673,17 @@ func (e *bridgeEntry) awaitReady(path string, timeout time.Duration) error {
 		if dead {
 			return errors.New("the proxy bridge exited during startup")
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return fmt.Errorf("ready signal not received within %s", timeout)
 		}
-		time.Sleep(50 * time.Millisecond)
+		if interval > remaining {
+			interval = remaining
+		}
+		time.Sleep(interval)
+		if interval < bridgeReadyPollMax {
+			interval *= 2
+		}
 	}
 }
 
@@ -692,6 +751,9 @@ func (e *bridgeEntry) stopLocked() {
 	if e.stdin != nil {
 		_ = e.stdin.Close()
 	}
+	// The process being stopped is deliberately gone: invalidate its waiter
+	// so it cannot report this entry dead after a fresh launch started.
+	e.gen++
 	e.cmd = nil
 	e.stdin = nil
 	e.socks = nil
@@ -760,8 +822,10 @@ type bridgeConn struct {
 	entry *bridgeEntry
 }
 
+// newBridgeConn wraps a relayed connection. The caller must have pinned the
+// entry already (dialThroughBridge pins before dialing so the idle sweeper
+// cannot recycle the helper mid-handshake).
 func newBridgeConn(conn net.Conn, entry *bridgeEntry) *bridgeConn {
-	entry.inUse.Add(1)
 	return &bridgeConn{Conn: conn, entry: entry}
 }
 
@@ -771,32 +835,79 @@ func (c *bridgeConn) Close() error {
 	return errClose
 }
 
+// CloseWrite and CloseRead forward half-close to the wrapped connection when
+// it supports them. Embedding net.Conn would otherwise hide those methods, so
+// a consumer that half-closes a stream (websocket or SSE teardown) would fall
+// back to a full close.
+func (c *bridgeConn) CloseWrite() error {
+	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
+	return nil
+}
+
+func (c *bridgeConn) CloseRead() error {
+	if closer, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return closer.CloseRead()
+	}
+	return nil
+}
+
+// pruneCandidate reports whether a failed entry has been idle long enough to
+// be forgotten. Failed entries are kept for a while so the actionable error
+// keeps surfacing on retries instead of re-running a doomed handshake.
+func (e *bridgeEntry) pruneCandidate(now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err == nil || e.launching || e.inUse.Load() != 0 {
+		return false
+	}
+	lastFail := e.lastFail.Load()
+	if lastFail == 0 {
+		return false
+	}
+	return now.Sub(time.Unix(0, lastFail)) > bridgeRetainFailed
+}
+
 // startBridgeSweeper recycles idle helpers. The idle window is re-read from
 // the environment on every tick so tests (and operators) can change it at
-// runtime; the interval itself is cheap.
+// runtime; the interval itself is cheap. Failed registry entries are pruned
+// as well, which bounds the map when proxy URLs churn (rotating credentials,
+// per-request overrides) instead of accumulating one entry per variant.
 func startBridgeSweeper() {
 	go func() {
 		ticker := time.NewTicker(bridgeSweepInterval)
 		defer ticker.Stop()
 		for range ticker.C {
 			idle := bridgeIdleDuration()
-			if idle <= 0 {
-				continue
-			}
 			bridgeRegistryMu.Lock()
 			entries := make([]*bridgeEntry, 0, len(bridgeRegistry))
 			for _, entry := range bridgeRegistry {
 				entries = append(entries, entry)
 			}
 			bridgeRegistryMu.Unlock()
-			cutoff := time.Now().Add(-idle).UnixNano()
+			now := time.Now()
+			cutoff := now.Add(-idle).UnixNano()
 			for _, entry := range entries {
 				entry.mu.Lock()
-				if entry.launching && entry.running && !entry.dead &&
+				if idle > 0 && entry.launching && entry.running && !entry.dead &&
 					entry.inUse.Load() == 0 && entry.lastUsed.Load() < cutoff {
 					entry.stopLocked()
 				}
+				dir := entry.dir
+				key := entry.spec.key
 				entry.mu.Unlock()
+				if !entry.pruneCandidate(now) {
+					continue
+				}
+				bridgeRegistryMu.Lock()
+				if bridgeRegistry[key] == entry {
+					delete(bridgeRegistry, key)
+				}
+				bridgeRegistryMu.Unlock()
+				if dir != "" {
+					_ = os.RemoveAll(dir)
+				}
 			}
 		}
 	}()

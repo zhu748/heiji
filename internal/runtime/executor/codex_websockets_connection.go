@@ -293,19 +293,13 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth 
 		// A dialer (instead of Proxy) covers the websocket handshake and
 		// every subsequent frame; the launcher in sdk/proxyutil bridges
 		// the node to a loopback SOCKS5 endpoint.
-		proxyDialer, _, errBridge := proxyutil.BuildDialer(proxyURL)
+		dialContext, errBridge := proxyutil.NewBridgeDialContext(proxyURL)
 		if errBridge != nil {
 			log.Errorf("codex websockets executor: proxy bridge setup failed: %v", errBridge)
 			return dialer
 		}
 		dialer.Proxy = nil
-		if contextDialer, ok := proxyDialer.(proxy.ContextDialer); ok {
-			dialer.NetDialContext = contextDialer.DialContext
-		} else {
-			dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-				return proxyDialer.Dial(network, addr)
-			}
-		}
+		dialer.NetDialContext = dialContext
 	case "socks5", "socks5h":
 		var proxyAuth *proxy.Auth
 		if setting.URL.User != nil {

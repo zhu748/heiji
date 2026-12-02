@@ -156,12 +156,10 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 	case ModeDirect:
 		return NewDirectTransport(), setting.Mode, nil
 	case ModeProxy:
-		if isBridgeScheme(setting.URL.Scheme) {
-			spec, errSpec := parseBridgeSpec(setting.URL)
-			if errSpec != nil {
-				return nil, setting.Mode, errSpec
-			}
-			return buildBridgeTransport(spec), setting.Mode, nil
+		// Parse normalized the node description already; reuse it instead of
+		// re-deriving it here (one source of truth for the URL syntax).
+		if setting.bridge != nil {
+			return buildBridgeTransport(setting.bridge), setting.Mode, nil
 		}
 		if setting.URL.Scheme == "socks5" || setting.URL.Scheme == "socks5h" {
 			var proxyAuth *proxy.Auth
@@ -268,12 +266,10 @@ func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
 	case ModeDirect:
 		return proxy.Direct, setting.Mode, nil
 	case ModeProxy:
-		if isBridgeScheme(setting.URL.Scheme) {
-			spec, errSpec := parseBridgeSpec(setting.URL)
-			if errSpec != nil {
-				return nil, setting.Mode, errSpec
-			}
-			return &bridgeProtocolDialer{spec: spec}, setting.Mode, nil
+		// Parse normalized the node description already; reuse it instead of
+		// re-deriving it here (one source of truth for the URL syntax).
+		if setting.bridge != nil {
+			return &bridgeProtocolDialer{spec: setting.bridge}, setting.Mode, nil
 		}
 		if setting.URL.Scheme == "http" || setting.URL.Scheme == "https" {
 			return &httpConnectDialer{proxyURL: setting.URL, dialer: proxy.Direct}, setting.Mode, nil
