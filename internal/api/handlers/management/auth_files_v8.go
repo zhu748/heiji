@@ -101,7 +101,14 @@ func validateOAuthSessionProxyURL(raw string) (string, error) {
 	if strings.HasSuffix(setting.URL.Host, ":") {
 		return "", fmt.Errorf("invalid proxy_url")
 	}
-	if setting.URL.RawQuery != "" || setting.URL.Fragment != "" || (setting.URL.Path != "" && setting.URL.Path != "/") {
+	// Bridge schemes carry node parameters (transport/realm/sni/ca/mtu/...)
+	// in the query component per RFC 7065, so a query is part of the proxy
+	// URL for them; for every other scheme it stays rejected.
+	if !proxyutil.IsBridgeScheme(setting.URL.Scheme) {
+		if setting.URL.RawQuery != "" || setting.URL.Fragment != "" || (setting.URL.Path != "" && setting.URL.Path != "/") {
+			return "", fmt.Errorf("invalid proxy_url")
+		}
+	} else if setting.URL.Fragment != "" {
 		return "", fmt.Errorf("invalid proxy_url")
 	}
 	if (setting.URL.Scheme == "socks5" || setting.URL.Scheme == "socks5h") && setting.URL.Port() == "" {

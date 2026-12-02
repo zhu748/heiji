@@ -287,6 +287,8 @@ routing:
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/
+  # TURN/TURNS/SSTP proxies are also supported via the proxy bridge helper
+  # (see docs/proxy-bridge.md), e.g. turn://user:pass@turn.example.com:3478
   # Per-entry proxy-url also supports "direct" or "none" to bypass both the global proxy-url and environment proxies explicitly.
   proxy-url: ""
   # Connection pooling has no global switch: it is enabled per api-key credential with

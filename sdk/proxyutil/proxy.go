@@ -36,6 +36,9 @@ type Setting struct {
 	Raw  string
 	Mode Mode
 	URL  *url.URL
+	// bridge carries the normalized TURN/TURNS/SSTP node description when
+	// URL uses one of those schemes; it is nil otherwise.
+	bridge *bridgeSpec
 }
 
 // Parse normalizes a proxy configuration value into inherit, direct, or proxy modes.
@@ -58,7 +61,10 @@ func Parse(raw string) (Setting, error) {
 		setting.Mode = ModeInvalid
 		return setting, fmt.Errorf("parse proxy URL failed")
 	}
-	if parsedURL.Scheme == "" || parsedURL.Host == "" {
+	// The bridge schemes (turn/turns/sstp) also accept the RFC 7065 opaque
+	// form without a "//" authority, so an opaque URL with a known bridge
+	// scheme is a valid proxy URL too.
+	if parsedURL.Scheme == "" || (parsedURL.Host == "" && parsedURL.Opaque == "") {
 		setting.Mode = ModeInvalid
 		return setting, fmt.Errorf("proxy URL missing scheme/host")
 	}
@@ -68,6 +74,16 @@ func Parse(raw string) (Setting, error) {
 		setting.Mode = ModeProxy
 		setting.URL = parsedURL
 		return setting, nil
+	case bridgeSchemeTURN, bridgeSchemeTURNS, bridgeSchemeSSTP:
+		spec, errSpec := parseBridgeSpec(parsedURL)
+		if errSpec != nil {
+			setting.Mode = ModeInvalid
+			return setting, errSpec
+		}
+		setting.Mode = ModeProxy
+		setting.URL = parsedURL
+		setting.bridge = spec
+		return setting, nil
 	default:
 		setting.Mode = ModeInvalid
 		return setting, fmt.Errorf("unsupported proxy scheme: %s", parsedURL.Scheme)
@@ -76,10 +92,15 @@ func Parse(raw string) (Setting, error) {
 
 // ValidRequestProxy reports whether raw is a concrete execution proxy override.
 // The host must be present, and an explicit port must be in the range 1-65535.
+// Bridge specs (turn/turns/sstp) satisfy this through their normalized fields,
+// because the RFC 7065 opaque form has no URL host component.
 func ValidRequestProxy(raw string) bool {
 	setting, errParse := Parse(raw)
 	if errParse != nil || setting.Mode != ModeProxy || setting.URL == nil {
 		return false
+	}
+	if setting.bridge != nil {
+		return setting.bridge.Server != "" && setting.bridge.Port >= 1 && setting.bridge.Port <= 65535
 	}
 	if strings.TrimSpace(setting.URL.Hostname()) == "" {
 		return false
@@ -90,6 +111,13 @@ func ValidRequestProxy(raw string) bool {
 	}
 	number, errPort := strconv.Atoi(port)
 	return errPort == nil && number >= 1 && number <= 65535
+}
+
+// IsBridgeScheme reports whether the scheme names a helper-backed proxy
+// protocol (TURN/TURNS/SSTP) managed by the bridge launcher in this
+// package; it lets callers route such proxies through bridge dialers.
+func IsBridgeScheme(scheme string) bool {
+	return isBridgeScheme(scheme)
 }
 
 func cloneDefaultTransport() *http.Transport {
@@ -128,6 +156,13 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 	case ModeDirect:
 		return NewDirectTransport(), setting.Mode, nil
 	case ModeProxy:
+		if isBridgeScheme(setting.URL.Scheme) {
+			spec, errSpec := parseBridgeSpec(setting.URL)
+			if errSpec != nil {
+				return nil, setting.Mode, errSpec
+			}
+			return buildBridgeTransport(spec), setting.Mode, nil
+		}
 		if setting.URL.Scheme == "socks5" || setting.URL.Scheme == "socks5h" {
 			var proxyAuth *proxy.Auth
 			if setting.URL.User != nil {
@@ -233,6 +268,13 @@ func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
 	case ModeDirect:
 		return proxy.Direct, setting.Mode, nil
 	case ModeProxy:
+		if isBridgeScheme(setting.URL.Scheme) {
+			spec, errSpec := parseBridgeSpec(setting.URL)
+			if errSpec != nil {
+				return nil, setting.Mode, errSpec
+			}
+			return &bridgeProtocolDialer{spec: spec}, setting.Mode, nil
+		}
 		if setting.URL.Scheme == "http" || setting.URL.Scheme == "https" {
 			return &httpConnectDialer{proxyURL: setting.URL, dialer: proxy.Direct}, setting.Mode, nil
 		}
@@ -383,6 +425,13 @@ func Redact(raw string) string {
 
 	parsedURL, errParse := url.Parse(trimmed)
 	if errParse != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+		// Bridge schemes also have an RFC 7065 opaque form without a host
+		// component; redact those from the normalized spec instead.
+		if errParse == nil && parsedURL.Scheme != "" && parsedURL.Opaque != "" && isBridgeScheme(parsedURL.Scheme) {
+			if spec, errSpec := parseBridgeSpec(parsedURL); errSpec == nil {
+				return "<" + spec.display() + ">"
+			}
+		}
 		return "<invalid proxy URL>"
 	}
 

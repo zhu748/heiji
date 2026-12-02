@@ -255,7 +255,9 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 			}
 			baseTransport = builtTransport
 			builtByProxyutil = true
-			if setting.URL != nil && (strings.EqualFold(setting.URL.Scheme, "socks5") || strings.EqualFold(setting.URL.Scheme, "socks5h")) {
+			if setting.URL != nil && (strings.EqualFold(setting.URL.Scheme, "socks5") || strings.EqualFold(setting.URL.Scheme, "socks5h") || proxyutil.IsBridgeScheme(setting.URL.Scheme)) {
+				// The transport's DialContext is already a proxy dialer (SOCKS5
+				// direct, or the loopback SOCKS5 endpoint of the bridge).
 				isConfiguredSOCKS = true
 			}
 		default: // ModeInherit
@@ -674,6 +676,19 @@ func dialProxyTunnel(
 ) (net.Conn, error) {
 	if proxyURL == nil {
 		return baseDial(ctx, "tcp", targetAddr)
+	}
+
+	// TURN/TURNS/SSTP nodes are proxied through the loopback SOCKS5 endpoint
+	// of the bridge helper instead of a raw tunnel to the node itself.
+	if proxyutil.IsBridgeScheme(proxyURL.Scheme) {
+		bridgeDialer, _, errBridge := proxyutil.BuildDialer(proxyURL.String())
+		if errBridge != nil {
+			return nil, fmt.Errorf("pluginhost: proxy bridge setup: %w", errBridge)
+		}
+		if contextDialer, ok := bridgeDialer.(proxy.ContextDialer); ok {
+			return contextDialer.DialContext(ctx, "tcp", targetAddr)
+		}
+		return bridgeDialer.Dial("tcp", targetAddr)
 	}
 
 	pHost := proxyURL.Hostname()
